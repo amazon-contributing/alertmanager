@@ -1,9 +1,15 @@
 # AWS Changes vs upstream
 
 Auto-generated — do not edit by hand. Delta of `main` vs `upstream/main` (patch-id aware: upstream-absorbed changes drop out automatically).
-**Total carried changes: 12**
+**Total carried changes: 13**
 
-Generated from `cortex-main` @ `e4b8106a29` vs `upstream/main` on 2026-12-07 08:13 UTC.
+Generated from `cortex-main` @ `a2df3518f4` vs `upstream/main` on 2026-12-08 18:58 UTC.
+
+## Fixes
+
+| Change | Owner | Upstream status | PR | Issue | Commit |
+|---|---|---|---|---|---|
+| sns: apply api_url to the SNS client only, not the session | benye | none | - | - | [`c84c77b4ac`](https://github.com/amazon-contributing/alertmanager/commit/c84c77b4acab5a556a8db5540ef95ed3caf4eeee) |
 
 ## Build/tooling
 
