@@ -156,18 +156,23 @@ func createSNSClient(httpClient *http.Client, n *Notifier, tmpl func(string) str
 	if n.conf.Sigv4.AccessKey != "" && n.conf.Sigv4.SecretKey != "" {
 		creds = credentials.NewStaticCredentials(n.conf.Sigv4.AccessKey, string(n.conf.Sigv4.SecretKey), "")
 	}
+	apiURL := tmpl(n.conf.APIUrl)
+	if *tmplErr != nil {
+		return nil, notify.NewErrorWithReason(notify.ClientErrorReason, errors.Wrap(*tmplErr, "execute 'api_url' template"))
+	}
+	// Do not set api_url on the session. In aws-sdk-go v1 a session-level
+	// Endpoint applies to every client built from the session, including the
+	// STS client that the default credential chain uses for web identity, so
+	// credential requests would also go to api_url. api_url is applied to the
+	// SNS client only, below.
 	sess, err := session.NewSessionWithOptions(session.Options{
 		Config: aws.Config{
-			Region:   aws.String(n.conf.Sigv4.Region),
-			Endpoint: aws.String(tmpl(n.conf.APIUrl)),
+			Region: aws.String(n.conf.Sigv4.Region),
 		},
 		Profile: n.conf.Sigv4.Profile,
 	})
 	if err != nil {
 		return nil, err
-	}
-	if *tmplErr != nil {
-		return nil, notify.NewErrorWithReason(notify.ClientErrorReason, errors.Wrap(*tmplErr, "execute 'api_url' template"))
 	}
 
 	if n.conf.Sigv4.RoleARN != "" {
@@ -190,7 +195,12 @@ func createSNSClient(httpClient *http.Client, n *Notifier, tmpl func(string) str
 		creds = stscreds.NewCredentials(stsSess, n.conf.Sigv4.RoleARN)
 	}
 	// Use our generated session with credentials to create the SNS Client.
-	client := sns.New(sess, &aws.Config{Credentials: creds, HTTPClient: httpClient})
+	// api_url overrides the endpoint of the SNS client only.
+	client := sns.New(sess, &aws.Config{
+		Credentials: creds,
+		HTTPClient:  httpClient,
+		Endpoint:    aws.String(apiURL),
+	})
 	// We will always need a region to be set by either the local config or the environment.
 	if aws.StringValue(sess.Config.Region) == "" {
 		return nil, fmt.Errorf("region not configured in sns.sigv4.region or in default credentials chain")
