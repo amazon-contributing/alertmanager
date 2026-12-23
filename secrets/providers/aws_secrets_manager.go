@@ -184,6 +184,12 @@ func (a *AWSSecretsManagerProvider) UpdateComplete() {
 			a.secretFetchers.Dec()
 		}
 	}
+	// A fetcher whose metrics collided with a fetcher stopped above (same
+	// secret name, different ARN) could not register them. Register them now
+	// that the old collectors are gone.
+	for _, fetcher := range a.fetchers {
+		fetcher.metrics.register(a.reg, a.logger)
+	}
 	// reset new fetchers
 	a.newFetchers = make(map[string]struct{})
 	a.logger.Debug("Update complete", "fetchers", len(a.fetchers))
@@ -245,7 +251,7 @@ func newSecretFetcher(ctx context.Context, logger *slog.Logger, reg prometheus.R
 		secretName:    parsedARN.Resource,
 		stopCh:        make(chan struct{}),
 	}
-	sf.metrics = NewSecretFetcherMetrics(reg, sf.secretName)
+	sf.metrics = NewSecretFetcherMetrics(reg, logger, sf.secretName)
 	sf.ticker = time.NewTicker(sf.secretConfig.RefreshInterval)
 	sf.createSecretsManagerClient()
 	go sf.run()
@@ -430,17 +436,53 @@ type SecretFetcherMetrics struct {
 	secretFetchSuccess           prometheus.Counter
 	secretState                  *prometheus.GaugeVec
 	timeSinceLastSuccessfulFetch prometheus.Gauge
+
+	// registered tracks which collectors this instance registered. Unregister
+	// removes only those: prometheus.Registerer.Unregister matches by
+	// descriptor, so it would otherwise remove another fetcher's collector
+	// with the same secret name.
+	registered map[prometheus.Collector]bool
+}
+
+func (sm *SecretFetcherMetrics) collectors() []prometheus.Collector {
+	return []prometheus.Collector{sm.secretFetchErrors, sm.secretFetchSuccess, sm.secretState, sm.timeSinceLastSuccessfulFetch}
+}
+
+// register registers the collectors not registered yet. Errors are logged
+// instead of panicking: the registry is shared by every tenant on the
+// Alertmanager instance, and two fetchers for different ARNs with the same
+// secret name produce collectors with the same identity.
+func (sm *SecretFetcherMetrics) register(reg prometheus.Registerer, logger *slog.Logger) {
+	if reg == nil {
+		return
+	}
+	for _, c := range sm.collectors() {
+		if sm.registered[c] {
+			continue
+		}
+		if err := reg.Register(c); err != nil {
+			if logger != nil {
+				logger.Warn("unable to register secret fetcher metric, will retry on next config update", "error", err)
+			}
+			continue
+		}
+		sm.registered[c] = true
+	}
 }
 
 func (sm *SecretFetcherMetrics) Unregister(reg prometheus.Registerer) {
-	reg.Unregister(sm.secretFetchErrors)
-	reg.Unregister(sm.secretFetchSuccess)
-	reg.Unregister(sm.secretState)
-	reg.Unregister(sm.timeSinceLastSuccessfulFetch)
+	if reg == nil {
+		return
+	}
+	for c := range sm.registered {
+		reg.Unregister(c)
+	}
+	sm.registered = map[prometheus.Collector]bool{}
 }
 
-func NewSecretFetcherMetrics(reg prometheus.Registerer, secretName string) *SecretFetcherMetrics {
+func NewSecretFetcherMetrics(reg prometheus.Registerer, logger *slog.Logger, secretName string) *SecretFetcherMetrics {
 	m := &SecretFetcherMetrics{
+		registered: map[prometheus.Collector]bool{},
 		secretFetchErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "alertmanager_remote_secret_fetch_failures_total",
 			Help: "Total number of failed secret fetches",
@@ -474,14 +516,7 @@ func NewSecretFetcherMetrics(reg prometheus.Registerer, secretName string) *Secr
 			},
 		}),
 	}
-	if reg != nil {
-		reg.MustRegister(
-			m.secretFetchErrors,
-			m.secretFetchSuccess,
-			m.secretState,
-			m.timeSinceLastSuccessfulFetch,
-		)
-	}
+	m.register(reg, logger)
 	return m
 }
 
