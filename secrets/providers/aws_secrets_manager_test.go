@@ -153,7 +153,7 @@ func TestFetchSecret(t *testing.T) {
 				done:          make(chan struct{}),
 				asyncCh:       make(chan struct{}),
 				lastRetrieved: time.Time{},
-				metrics:       NewSecretFetcherMetrics(reg, tt.secret.AWSSecretsManagerConfig.SecretARN),
+				metrics:       NewSecretFetcherMetrics(reg, nil, tt.secret.AWSSecretsManagerConfig.SecretARN),
 				reg:           reg,
 			}
 			fetcher.run()
@@ -494,6 +494,46 @@ func setupFetcher() (*secretFetcher, *prometheus.Registry) {
 		asyncCh:       make(chan struct{}),
 		lastRetrieved: time.Time{},
 		ctx:           context.Background(),
-		metrics:       NewSecretFetcherMetrics(reg, secretARN),
+		metrics:       NewSecretFetcherMetrics(reg, nil, secretARN),
 	}, reg
+}
+
+const dupTestName = "secret:my-secret"
+
+// Two fetchers for different ARNs with the same secret name produce collectors
+// with the same identity. Before the fix the second registration panicked
+// ("duplicate metrics collector registration attempted") and terminated the
+// multi-tenant Alertmanager.
+func TestSecretFetcherMetrics_SameName_NoPanic_ReRegistersAfterOldStops(t *testing.T) {
+	reg := prometheus.NewRegistry()
+
+	oldM := NewSecretFetcherMetrics(reg, nil, dupTestName)
+	newM := NewSecretFetcherMetrics(reg, nil, dupTestName)
+	if len(oldM.registered) != 4 || len(newM.registered) != 0 {
+		t.Fatalf("expected old=4 new=0 registered, got old=%d new=%d", len(oldM.registered), len(newM.registered))
+	}
+
+	// Unregistering the new fetcher must not remove the old fetcher's metrics.
+	newM.Unregister(reg)
+	oldM.secretFetchErrors.Inc()
+	if got := testutil.CollectAndCount(reg, "alertmanager_remote_secret_fetch_failures_total"); got != 1 {
+		t.Fatalf("expected old fetcher's series to survive, got %d", got)
+	}
+
+	// Old fetcher stops (UpdateComplete), then the survivor registers.
+	oldM.Unregister(reg)
+	newM.register(reg, nil)
+	if len(newM.registered) != 4 {
+		t.Fatalf("expected the surviving fetcher to register 4 collectors, got %d", len(newM.registered))
+	}
+	newM.secretFetchSuccess.Inc()
+	if got := testutil.CollectAndCount(reg, "alertmanager_remote_secret_fetch_success_total"); got != 1 {
+		t.Fatalf("expected 1 series from the surviving fetcher, got %d", got)
+	}
+}
+
+func TestSecretFetcherMetrics_NilRegisterer(t *testing.T) {
+	m := NewSecretFetcherMetrics(nil, nil, dupTestName)
+	m.register(nil, nil)
+	m.Unregister(nil)
 }
